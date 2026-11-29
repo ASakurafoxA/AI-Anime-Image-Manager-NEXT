@@ -94,6 +94,7 @@ describe("OnboardingOverlay", () => {
     vi.mocked(ipc.client.settings.getGpuSettings).mockResolvedValue({
       detected: null,
       deviceId: "auto",
+      deviceName: null,
       enabled: false,
       promptShown: false,
       searchImageSource: "thumbnail",

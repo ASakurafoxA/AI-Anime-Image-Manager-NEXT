@@ -12,7 +12,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { app, BrowserWindow } from "electron";
 import { captureWorkerOutput } from "@/services/diagnostics/worker-output";
-import { getSetting, setSetting } from "@/services/settings-manager";
+import {
+  deleteSetting,
+  getSetting,
+  setSetting,
+} from "@/services/settings-manager";
 import { trackChildProcess } from "@/services/tracked-child-processes";
 import { createLogger } from "@/utils/logger";
 import { getActiveEmbeddingAdapter } from "./ai/model-adapter";
@@ -344,7 +348,7 @@ export async function probeGpuCapability(
  * 不加版本号就会踩这个坑：代码改好了、用户升级后仍按旧结论跑
  * （继续"图像嵌入用 CPU"或用核显）。版本号不一致时旧缓存直接判废、下次启动重探。
  */
-export const GPU_DETECTOR_VERSION = 3;
+export const GPU_DETECTOR_VERSION = 4;
 
 /** Persist probe result so we don't re-detect on every launch. */
 export function cacheDetectionResult(result: GpuProbeResult): void {
@@ -385,12 +389,14 @@ export function getCachedDetection(): GpuProbeResult | null {
 }
 
 /**
- * 当前应交给 DirectML 的适配器序号（deviceId）。
- * 取不到（旧缓存 / 探测失败 / 实际上不需要选卡）时返回 null = 用系统默认适配器。
- */
-/**
  * 用户在「设置 → GPU 加速 → 使用显卡」里手选的适配器序号。
  * 值为 "auto"（或未设置/非法）时返回 null = 用自动挑出来的独显。
+ *
+ * ⚠️ 2026-11-29（会话#15）：**光有序号不算数，必须再核对"这个名字还是不是这张卡"**。
+ * 旧版存的是 `Win32_VideoController` 的顺序，而 DirectML 的 deviceId 是 **DXGI 顺序**，
+ * 两者会错位（本机 Win32 的 2 号 = RTX 4070，DXGI 的 2 号 = RX 6400）→
+ * "选了 4070、实际一直跑 6400"。所以第 4 版探测开始同时存 `gpu.deviceName`：
+ * 名字对不上或旧格式没名字，一律当作"没选"，回退自动模式。
  */
 export function getUserSelectedDeviceId(): number | null {
   const raw = getSetting("gpu.deviceId");
@@ -398,7 +404,59 @@ export function getUserSelectedDeviceId(): number | null {
     return null;
   }
   const parsed = Number.parseInt(raw, 10);
-  return Number.isInteger(parsed) && parsed >= 0 ? parsed : null;
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    return null;
+  }
+  const savedName = getSetting("gpu.deviceName");
+  if (!savedName) {
+    return null;
+  }
+  const cached = getCachedDetection();
+  const adapter = cached?.adapters?.find((item) => item.deviceId === parsed);
+  if (!adapter || adapter.name !== savedName) {
+    return null;
+  }
+  return parsed;
+}
+
+/**
+ * 把"旧版本留下的、按 Win32 序号存的选卡设置"作废成 `auto`。
+ *
+ * 调用时机：启动探测之后、设置页读取之前、补探测写缓存之后。
+ * 只在**确实判得出作废**时才写库：
+ *   · 序号非法 / 没有 `gpu.deviceName`（旧格式）→ 直接作废；
+ *   · 有缓存适配器清单、但该序号现在对不上这个名字 → 作废；
+ *   · 还没探测过（没有清单）→ 先不动，等探测完再判。
+ *
+ * @returns 是否发生了作废（写库）
+ */
+export function reconcileDeviceSelection(): boolean {
+  const raw = getSetting("gpu.deviceId");
+  if (!raw || raw === "auto") {
+    return false;
+  }
+  const reset = (): boolean => {
+    setSetting("gpu.deviceId", "auto");
+    deleteSetting("gpu.deviceName");
+    return true;
+  };
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    return reset();
+  }
+  const savedName = getSetting("gpu.deviceName");
+  if (!savedName) {
+    return reset();
+  }
+  const cached = getCachedDetection();
+  if (!cached?.adapters || cached.adapters.length === 0) {
+    return false;
+  }
+  const adapter = cached.adapters.find((item) => item.deviceId === parsed);
+  if (!adapter || adapter.name !== savedName) {
+    return reset();
+  }
+  return false;
 }
 
 /**
@@ -573,6 +631,8 @@ export async function resolveDmlDeviceId(
     merged.gpuName = cached?.gpuName;
   }
   cacheDetectionResult(merged);
+  // 新清单到手后立刻复核手选序号：旧版本按 Win32 顺序存的号在这里被作废回 auto。
+  reconcileDeviceSelection();
   return typeof directMl.dmlDeviceId === "number" ? directMl.dmlDeviceId : null;
 }
 
@@ -638,6 +698,8 @@ export async function probeAndNotifyIfNeeded(): Promise<void> {
     const modelsDir = findModelsDir();
     result = await probeGpuCapability(modelsDir);
     cacheDetectionResult(result);
+    // 探测完顺手复核一次"手选的显卡"：序号对不上就作废回 auto（见 reconcileDeviceSelection）
+    reconcileDeviceSelection();
     log.info(
       {
         dmlAvailable: result.dmlAvailable,

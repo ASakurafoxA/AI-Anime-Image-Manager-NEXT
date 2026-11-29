@@ -1,4 +1,4 @@
-﻿import { CheckCircle2, MinusCircle, XCircle } from "lucide-react";
+import { CheckCircle2, MinusCircle, XCircle } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { FilterDropdown } from "@/components/filter-dropdown";
@@ -18,9 +18,9 @@ type DetectPhase =
 
 interface GpuAdapterInfo {
   deviceId: number;
+  error?: string;
   name: string | null;
   ok: boolean;
-  error?: string;
   probeTimeMs?: number;
   virtual?: boolean;
 }
@@ -42,6 +42,8 @@ interface GpuSettingsResponse {
   deviceId: string;
   /** 多卡模式下勾选的适配器序号 */
   deviceIds?: number[];
+  /** 手选显卡时一起存下的名字（校验序号是否仍指向同一张卡） */
+  deviceName?: string | null;
   /** 多卡模式下实际生效的设备序号（每个序号一个 worker） */
   effectiveDevices?: Array<number | null>;
   enabled: boolean;
@@ -304,7 +306,10 @@ export function GpuSettingsCard({
     if (!enabled || autoDetectRef.current) {
       return;
     }
-    if (detectedInfo?.embeddingDmlAvailable !== undefined && detectedInfo?.embeddingDmlAvailable !== null) {
+    if (
+      detectedInfo?.embeddingDmlAvailable !== undefined &&
+      detectedInfo?.embeddingDmlAvailable !== null
+    ) {
       return;
     }
     if (detectPhase !== "idle") {
@@ -337,14 +342,7 @@ export function GpuSettingsCard({
       setSaving(false);
       onBusyChange?.(false);
     }
-  }, [
-    deviceId,
-    enabled,
-    onBusyChange,
-    onEnabledChange,
-    searchImageSource,
-    t,
-  ]);
+  }, [deviceId, enabled, onBusyChange, onEnabledChange, searchImageSource, t]);
 
   const handleEnabledChange = useCallback(
     (nextEnabled: boolean) => {
@@ -360,6 +358,27 @@ export function GpuSettingsCard({
   const usableAdapters = (detectedInfo?.adapters ?? []).filter(
     (a) => a.ok && !a.virtual
   );
+  const adapterOptions = [
+    {
+      label: detectedInfo?.gpuName
+        ? t("gpuAdapterAuto", { gpuName: detectedInfo.gpuName })
+        : t("gpuAdapterAutoGeneric"),
+      value: "auto",
+    },
+    ...usableAdapters.map((adapter) => ({
+      label: adapter.name ?? t("gpuAdapterIndex", { index: adapter.deviceId }),
+      value: String(adapter.deviceId),
+    })),
+  ];
+  /**
+   * 2026-11-29（会话#15）：**存着的序号可能已经不在列表里**（换驱动 / 旧版本的序号语义变了）。
+   * 这时不要显示空白，退回"自动"，避免用户以为设置丢了或选不中。
+   */
+  const selectedDeviceValue = adapterOptions.some(
+    (option) => option.value === deviceId
+  )
+    ? deviceId
+    : "auto";
   /**
    * 自用（多卡·修复 2026-10-09）：**只要有"已知的显卡"就把这一块显示出来**。
    *
@@ -456,22 +475,9 @@ export function GpuSettingsCard({
                 ariaLabel={t("gpuAdapterTitle")}
                 className="w-full max-w-[420px]"
                 onChange={(value) => setDeviceId(value)}
-                options={[
-                  {
-                    label: detectedInfo?.gpuName
-                      ? t("gpuAdapterAuto", { gpuName: detectedInfo.gpuName })
-                      : t("gpuAdapterAutoGeneric"),
-                    value: "auto",
-                  },
-                  ...usableAdapters.map((adapter) => ({
-                    label:
-                      adapter.name ??
-                      t("gpuAdapterIndex", { index: adapter.deviceId }),
-                    value: String(adapter.deviceId),
-                  })),
-                ]}
+                options={adapterOptions}
                 placeholder={t("gpuAdapterTitle")}
-                value={deviceId}
+                value={selectedDeviceValue}
               />
             </div>
             <p className="text-[11px] text-muted-foreground/60 leading-relaxed [overflow-wrap:anywhere]">
@@ -480,7 +486,7 @@ export function GpuSettingsCard({
           </div>
         )}
 
-                {/* Feature status */}
+        {/* Feature status */}
         {/*
           自用（多卡）：每张卡的实时速度显示在这里。
           用户的要求：**单卡完全不显示**；**≥2 张才显示，用几张显示几个**（最多 3 个）。

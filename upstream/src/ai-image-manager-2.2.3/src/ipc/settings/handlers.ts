@@ -25,14 +25,15 @@ import {
   setLanPort as setLanPortValue,
   setPermanentPassword as setPermanentPasswordValue,
   setRandomLanPort as setRandomLanPortValue,
-  setTempPassword as setTempPasswordValue,
   setTempPasswordHours as setTempPasswordHoursValue,
+  setTempPassword as setTempPasswordValue,
   TEMP_PASSWORD_HOUR_OPTIONS,
 } from "@/services/lan-access";
 import { notifySequencesChanged } from "@/services/photo-sequences";
 import { registry } from "@/services/registry";
 import { refreshSequenceSuggestions } from "@/services/sequence-suggestions";
 import {
+  deleteSetting,
   getAllSettings,
   getSetting,
   setSetting,
@@ -46,7 +47,6 @@ import {
   parseCloseBehavior,
 } from "@/types/app-preferences";
 import { normalizeSequenceDetectionSettings } from "@/types/sequence-detection-settings";
-import { createLogger } from "@/utils/logger";
 import {
   getDataPath,
   isDefaultDataPath,
@@ -56,6 +56,7 @@ import {
   DATA_PATH_SUBDIRECTORIES,
   inspectDataPathDestination,
 } from "@/utils/data-path-destination";
+import { createLogger } from "@/utils/logger";
 
 const diagLog = (msg: string) => {
   try {
@@ -662,40 +663,36 @@ export const checkMirrorHealth = os.handler(async () => {
   return { results };
 });
 
-const VIRTUAL_GPU_RE =
-  /virtual|mumu|oray|remote\s*display|basic\s*display|hyper-?v|vmware|virtualbox|citrix|parsec|indirect\s*display/i;
-
 export const getGpuSettings = os.handler(async () => {
+  const { getCachedDetection, reconcileDeviceSelection } = await import(
+    "@/services/gpu-detector"
+  );
+  /*
+   * 2026-11-29（会话#15）：先把"按 Win32 顺序存下的旧选卡序号"作废。
+   * 不作废的话，界面会继续显示"已选 RTX 4070"，实际序号指向另一张卡（RX 6400）。
+   */
+  reconcileDeviceSelection();
   const enabled = getSetting("gpu.enabled") === "true";
   const promptShown = getSetting("gpu.promptShown") === "true";
   // 自用新增：手选显卡（"auto" 或适配器序号）
   const deviceId = getSetting("gpu.deviceId") ?? "auto";
+  /**
+   * 和序号一起存名字（DirectML 的序号是 DXGI 枚举顺序，会随驱动/显示变更而变），
+   * 名字对不上就说明"这张卡不在原来的位置了"，按自动处理（见 getUserSelectedDeviceId）。
+   */
+  const deviceName = getSetting("gpu.deviceName");
   // 自用新增：以图搜图特征来源（thumbnail = 快 / original = 保真）
   const { getSearchImageSource } = await import(
     "@/services/ai/search-image-source"
   );
   const searchImageSource = getSearchImageSource();
   // 2026-10-19：多卡并行已移除，只剩"选显卡"（gpu.deviceId）
-  let detected: Record<string, unknown> | null = null;
-  const raw = getSetting("gpu.detected");
-  if (raw) {
-    try {
-      detected = JSON.parse(raw);
-      // Reject stale cache that captured a virtual display adapter
-      // (e.g. OrayIddDriver, MuMu, Hyper-V) instead of the real GPU.
-      if (
-        detected &&
-        typeof detected.gpuName === "string" &&
-        VIRTUAL_GPU_RE.test(detected.gpuName)
-      ) {
-        detected = null;
-      }
-    } catch {
-      /* ignore malformed */
-    }
-  }
+  // 缓存统一走 getCachedDetection()：它按 detectorVersion 作废旧结论，
+  // 也顺带挡掉"探针抓到虚拟显示器"的脏结果（这里不再自己解析 JSON）。
+  const detected = getCachedDetection();
   return {
     deviceId,
+    deviceName,
     enabled,
     detected,
     /** @deprecated 多卡并行已移除，恒为空数组（保留字段仅为兼容旧测试/旧渲染层） */
@@ -725,6 +722,25 @@ export const setGpuSettings = os
     setSetting("gpu.enabled", String(input.enabled));
     if (input.deviceId !== undefined) {
       setSetting("gpu.deviceId", input.deviceId);
+      /*
+       * 2026-11-29（会话#15）：**序号必须连着名字一起存**。
+       * DirectML 的 deviceId 是 DXGI 枚举序号，换驱动/接显示器就可能变；
+       * 只存序号的话，下次启动无法判断"这个 2 号还是不是当初那张卡"，
+       * 用户就会看到"选了 4070 却一直跑 6400"。名字是校验用的锚点。
+       */
+      const { getCachedDetection } = await import("@/services/gpu-detector");
+      const parsed = Number.parseInt(input.deviceId, 10);
+      const adapterName =
+        Number.isInteger(parsed) && parsed >= 0
+          ? (getCachedDetection()?.adapters?.find(
+              (item) => item.deviceId === parsed
+            )?.name ?? null)
+          : null;
+      if (adapterName) {
+        setSetting("gpu.deviceName", adapterName);
+      } else {
+        deleteSetting("gpu.deviceName");
+      }
     }
     if (input.searchImageSource !== undefined) {
       const { setSearchImageSource } = await import(
@@ -763,7 +779,9 @@ export const getGpuSpeeds = os.handler(async () => {
   const { resolveWorkerDevices, getCachedDetection } = await import(
     "@/services/gpu-detector"
   );
-  const { getEmbedPerDeviceStats } = await import("@/services/embed-worker-pool");
+  const { getEmbedPerDeviceStats } = await import(
+    "@/services/embed-worker-pool"
+  );
   const { getPixaiPerDeviceStats } = await import(
     "@/services/ai/pixai-tagger-client"
   );
@@ -779,7 +797,9 @@ export const getGpuSpeeds = os.handler(async () => {
     if (deviceId === null) {
       return null;
     }
-    const adapter = cached?.adapters?.find((item) => item.deviceId === deviceId);
+    const adapter = cached?.adapters?.find(
+      (item) => item.deviceId === deviceId
+    );
     return adapter?.name ?? null;
   };
   const speedFor = (deviceId: number | null) => {
@@ -805,11 +825,17 @@ export const getGpuSpeeds = os.handler(async () => {
 });
 
 export const checkGpuCapability = os.handler(async () => {
-  const { probeGpuCapability, cacheDetectionResult, findModelsDir } =
-    await import("@/services/gpu-detector");
+  const {
+    probeGpuCapability,
+    cacheDetectionResult,
+    findModelsDir,
+    reconcileDeviceSelection,
+  } = await import("@/services/gpu-detector");
   const modelsDir = findModelsDir();
   const result = await probeGpuCapability(modelsDir);
   cacheDetectionResult(result);
+  // 重新探测后序号可能变：对不上名字就把手选设置作废回 auto
+  reconcileDeviceSelection();
   return result;
 });
 
@@ -851,7 +877,8 @@ const lanTempHoursSchema = z
   .number()
   .int()
   .refine(
-    (value) => (TEMP_PASSWORD_HOUR_OPTIONS as readonly number[]).includes(value),
+    (value) =>
+      (TEMP_PASSWORD_HOUR_OPTIONS as readonly number[]).includes(value),
     { message: "不支持的临时口令有效时长" }
   );
 
